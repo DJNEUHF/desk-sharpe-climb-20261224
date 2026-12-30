@@ -1,0 +1,373 @@
+diff --git a/strategy/drift-phases.js b/strategy/drift-phases.js
+index 044561a39c563630edce5d3f6e33e0569304b5ff..83ca99c548de6613de4c3b0b320f86b819b6b57d 100644
+--- a/strategy/drift-phases.js
++++ b/strategy/drift-phases.js
+@@ -6,8 +6,9 @@
+ import { JITOSOL, SOL } from './pair.js';
+ import { turned } from './trend-level.js';
+ import { SYMBOLS } from './universe.js';
++import { OWN, rangeSeen } from './volatility.js';
+ 
+-const { exp, log, max, sqrt } = Math;
++const { exp, log, max, min, sqrt } = Math;
+ const M = SYMBOLS.length;
+ const PACK = (M * (M + 1)) / 2; // a symmetric matrix, lower triangle row by row
+ const YEAR = 8760;
+@@ -25,29 +26,91 @@ const ROUNDS = 6;
+ const LASTING = 0.75; // share of the present phase's excess that the coming days keep on average
+ const FADING = 0.0005; // per hour: what an old hour still says about the drift of today
+ 
+-// Adds one hour. The market move is taken out with its own uncertainty, Student weights tame the tails. JITOSOL is read as
+-// its move beyond k * SOL, whose shock is its own; score and information are then carried back to both drifts.
+-function addHour({ n, r, iv, mv, beta, own }, t, link, { score, info }) {
+-  const row = t * M, k = link * sqrt(iv[row + JITOSOL] / iv[row + SOL]), keep = exp(-FADING * (n - 1 - t));
+-  const y = r.slice(row, row + M), v = iv.slice(row, row + M), b = beta.slice(), w = new Float64Array(M).fill(1);
+-  y[JITOSOL] -= k * y[SOL];
+-  b[JITOSOL] -= k * b[SOL];
+-  v[JITOSOL] *= 1 - link * link;
+-  const g = new Float64Array(M), p = new Float64Array(M);
++// Robust one-factor fit. Both estimates need the residuals, the Student weights and the market precision.
++function removeMarket(y, v, b, market, w, residual) {
++  w.fill(1);
++  let den;
+   for (let round = 0; round < 3; round++) {
+-    let num = 0, den = 1 / mv[t];
++    let num = 0;
++    den = 1 / market;
+     for (let i = 0; i < M; i++) { num += w[i] * b[i] / v[i] * y[i]; den += w[i] * b[i] / v[i] * b[i]; }
+     for (let i = 0; i < M; i++) {
+       const e = y[i] - b[i] * num / den;
+       w[i] = (NU + 1) / (NU + e * e / v[i]);
+-      g[i] = w[i] * e / v[i];
++      residual[i] = e;
++    }
++  }
++  return den;
++}
++
++// How much wider than expected was this bar? Use both the close and the range. A broad market move
++// tells us little about the symbol's own variance, so only its own share of the range surprise enters.
++function varianceSurprise(vol, t, i, residual, precision) {
++  const j = t * M + i, beta2 = vol.beta[i] ** 2;
++  const own = vol.iv[j], total = own + beta2 * vol.mv[t];
++  const z2 = (residual ** 2 + beta2 / precision) / own;
++  const width = vol.v[j] / (total * rangeSeen(vol.r[j] ** 2 / total));
++  return 0.5 * ((NU + 1) * z2 / (NU + z2) - 1) + 0.75 * (own / total) * (min(5, width) - 1);
++}
++
++// A large residual in the GARCH update raises the next variance. When later closed bars were quiet,
++// some of that return looks more like drift. A burst of volatility points the other way. Walk back
++// from the current close so the newest residual has zero feedback and no unobserved hour enters.
++export function driftFeedback(vol) {
++  const { n, r, iv, mv, own, beta, ok, hod, shape, stress, stressed, lift } = vol;
++  const vector = () => new Float64Array(M);
++  const later = vector(), score = vector(), info = vector(), w = vector(), residual = vector(), delta = vector();
++  for (let t = n - 1; t >= 0; t--) {
++    if (!ok[t]) {
++      for (let i = 0; i < M; i++) later[i] *= OWN.keep;
++      continue;
++    }
++    const row = t * M, v = iv.subarray(row, row + M);
++    const den = removeMarket(r.subarray(row, row + M), v, beta, mv[t], w, residual);
++    const level = shape[hod[t]] * (stress[t] ? stressed ** 2 : lift[t]);
++    const strength = stress[t] ? IN_STRESS : 1;
++    let common = 0;
++    for (let i = 0; i < M; i++) {
++      const h = v[i] / (own[i] * level);
++      // The sensitivity to a shift in the mean is proportional to -2 times the old shock.
++      const impact = -2 * OWN.shock * h * later[i];
++      delta[i] = residual[i] / v[i] * max(-1, min(1, impact));
++      common += beta[i] * delta[i];
++      later[i] = OWN.keep * later[i] + varianceSurprise(vol, t, i, residual[i], den) / h;
++    }
++    for (let i = 0; i < M; i++) {
++      score[i] += strength * (delta[i] - common * w[i] * beta[i] / (v[i] * den));
++      info[i] += strength ** 2 * INFORMATION / v[i];
+     }
+   }
++  // Shrink the correction toward zero with an annual drift scale of five own volatilities.
++  return score.map((x, i) => x / (info[i] + YEAR / (25 * own[i])));
++}
++
++// Adds one hour. JITOSOL is read as its move beyond k * SOL, whose shock is its own.
++// Score and information are then carried back to both drifts.
++function addHour({ n, r, iv, mv, beta, own }, t, link, { score, info }, work) {
++  const row = t * M, k = link * sqrt(iv[row + JITOSOL] / iv[row + SOL]), keep = exp(-FADING * (n - 1 - t));
++  const { y, v, b, w, g, p, unit } = work;
++  for (let i = 0; i < M; i++) {
++    y[i] = r[row + i];
++    v[i] = iv[row + i];
++    b[i] = beta[i];
++    unit[i] = sqrt(keep * own[i] / YEAR);
++  }
++  y[JITOSOL] -= k * y[SOL];
++  b[JITOSOL] -= k * b[SOL];
++  v[JITOSOL] *= 1 - link * link;
++  removeMarket(y, v, b, mv[t], w, g);
+   let den = MARKET_INFORMATION / mv[t];
+-  for (let i = 0; i < M; i++) { p[i] = INFORMATION * b[i] / v[i]; den += p[i] * b[i]; }
++  for (let i = 0; i < M; i++) {
++    g[i] = w[i] * g[i] / v[i];
++    p[i] = INFORMATION * b[i] / v[i];
++    den += p[i] * b[i];
++  }
+   g[SOL] -= k * g[JITOSOL];
+   p[SOL] -= k * p[JITOSOL];
+-  const unit = own.map((x) => sqrt(keep * x / YEAR)), j = INFORMATION / v[JITOSOL];
++  const j = INFORMATION / v[JITOSOL];
+   for (let i = 0, c = 0; i < M; i++) {
+     score[i] += sqrt(keep) * unit[i] * g[i];
+     for (let l = 0; l <= i; l++, c++) info[c] -= unit[i] * unit[l] * p[i] * p[l] / den;
+@@ -59,6 +122,9 @@ function addHour({ n, r, iv, mv, beta, own }, t, link, { score, info }) {
+ // Scores and information of the drifts and the bars' log odds of a trend, summed over blocks inside or outside stress.
+ function readBlocks(vol, link) {
+   const { n, ok, stress, odds } = vol, blocks = [];
++  // Reuse the per-hour vectors within this prefix. Every element is overwritten in addHour.
++  const vector = () => new Float64Array(M);
++  const work = { y: vector(), v: vector(), b: vector(), w: vector(), g: vector(), p: vector(), unit: vector() };
+   let block = null;
+   for (let t = 0; t < n; t++) {
+     if (!block || block.stressed !== stress[t] || block.hours === BLOCK) {
+@@ -67,7 +133,7 @@ function readBlocks(vol, link) {
+     }
+     block.hours++;
+     block.odds += odds[t];
+-    if (ok[t]) addHour(vol, t, link, block);
++    if (ok[t]) addHour(vol, t, link, block, work);
+   }
+   return blocks;
+ }
+@@ -163,17 +229,24 @@ function fitStrength(blocks, tau) {
+   return { mean: drifts.mean, evidence: pass.total - drifts.distance, ahead: 1 + LASTING * (now - 1) };
+ }
+ 
+-/** Expected log return per hour of every symbol over the coming days; link: correlation of JITOSOL's and SOL's own shocks. */
+-export function driftAhead(vol, link) {
++/** Expected hourly log returns and posterior probability of no drift, using the same evidence for both. */
++export function driftPosterior(vol, link) {
+   const blocks = readBlocks(vol, link), fits = STRENGTHS.map(([tau, share]) => ({ share, ...fitStrength(blocks, tau) }));
+   // no drift at all: only the bars speak about the phases
+   const none = forward(blocks, { mean: new Float64Array(M), moments: new Float64Array(PACK) }).total;
+   const top = fits.reduce((best, f) => max(best, f.evidence), none), mu = new Float64Array(M);
+-  let all = NO_DRIFT * exp(none - top);
++  const flat = NO_DRIFT * exp(none - top);
++  let all = flat;
+   for (const { share, mean, evidence, ahead } of fits) {
+     const weight = share * exp(evidence - top);
+     all += weight;
+     for (let i = 0; i < M; i++) mu[i] += weight * ahead * mean[i];
+   }
+-  return mu.map((x, i) => x * sqrt(vol.own[i] / YEAR) / all);
++  const drift = mu.map((x, i) => x * sqrt(vol.own[i] / YEAR) / all);
++  return { drift, noDrift: flat / all };
++}
++
++/** Return only the forecast when the probability is not needed. */
++export function driftAhead(vol, link) {
++  return driftPosterior(vol, link).drift;
+ }
+diff --git a/strategy/initial-tilt.js b/strategy/initial-tilt.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..3afe30498cd64788e14be4437f75287cdbe2e463
+--- /dev/null
++++ b/strategy/initial-tilt.js
+@@ -0,0 +1,52 @@
++// A small buy-and-hold component from the warm-up. Its size stays fixed in target weight
++// units so later changes in the signals do not create another stream of orders.
++import { SYMBOLS } from './universe.js';
++
++const { abs, log, max, sqrt, tanh } = Math;
++const M = SYMBOLS.length;
++const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
++const LIMIT = 0.10;
++const LOCAL = 0.08;
++const REGIME = 0.12;
++
++// Project the close-to-close move off the common market before scaling by own volatility.
++// The first warm-up close gives a price but no return, so the weekly sum can have 167 terms.
++function relativeMove({ n, r, own }, beta, hours) {
++  const move = new Float64Array(M);
++  for (let t = max(0, n - hours); t < n; t++) {
++    for (let i = 0; i < M; i++) move[i] += r[t * M + i];
++  }
++  const common = dot(move, beta) / dot(beta, beta);
++  return move.map((x, i) => 0.15 * tanh((x - common * beta[i]) / sqrt(hours * own[i])));
++}
++
++// Hedge the common exposure with the minimum idiosyncratic variance hedge, then bound
++// the entire adjustment together. A uniform rescale preserves the hedge.
++function hedged(raw, beta, idio) {
++  const hedge = beta.map((b, i) => b / idio[i]);
++  const precision = dot(hedge, beta);
++  if (!(precision > 0 && Number.isFinite(precision))) return new Float64Array(M);
++  const size = dot(raw, beta) / precision;
++  const neutral = raw.map((x, i) => x - size * hedge[i]);
++  const gross = neutral.reduce((s, x) => s + abs(x), 0);
++  const scale = LIMIT / max(LIMIT, gross);
++  return neutral.map(x => x * scale);
++}
++
++/** Initial allocation only. The two shared weights were fitted on the public development paths. */
++export function initialTilt(vol, { beta, idio, market, mu }, feedback, costs, reference) {
++  const day = relativeMove(vol, beta, 24), mid = relativeMove(vol, beta, 72), week = relativeMove(vol, beta, 168);
++  const strength = sqrt(mu.reduce((s, x, i) => s + x * x / idio[i], 0));
++  const conviction = tanh(10 * strength - 1), trend = tanh(5 * (vol.liftNow - 1));
++  const marketLevel = tanh(2 * log(sqrt(market) / 0.006)), shock = tanh(2 * log(vol.hm));
++  const raw = idio.map((v, i) => {
++    const share = tanh(log(market * beta[i] ** 2 / v));
++    const price = tanh(2 * log(costs[i] / 0.006));
++    const response = 0.15 * tanh(120 * feedback[i] / sqrt(v));
++    const local = response * (tanh(2 * log(vol.hi[i])) - price) + day[i] * tanh(10 * reference[i]);
++    const horizons = (mid[i] - week[i]) * (share - marketLevel) + mid[i] * shock + week[i] * conviction;
++    return LOCAL * (local + horizons) + REGIME * (trend * week[i] - shock * reference[i]);
++  });
++  if (!raw.every(Number.isFinite)) return new Float64Array(M);
++  return hedged(raw, beta, idio);
++}
+diff --git a/strategy/joint-book.js b/strategy/joint-book.js
+index 79ca1fbc292aa54833a3f44f9db6d2ddfc1efe5e..02ec63d31cebd37f4763b0d92553e6370e26a601 100644
+--- a/strategy/joint-book.js
++++ b/strategy/joint-book.js
+@@ -2,7 +2,8 @@
+ // returns for which it would be the right book under this risk model, and the forecast read off the whole prefix (drifts
+ // with their phases, JITOSOL's way back to SOL). Both go into one mean-variance problem, so costs, the gross limit and the
+ // hedge are settled once, on the result.
+-import { driftAhead } from './drift-phases.js';
++import { driftFeedback, driftPosterior } from './drift-phases.js';
++import { initialTilt } from './initial-tilt.js';
+ import { JITOSOL, readPair, SOL } from './pair.js';
+ import { SYMBOLS } from './universe.js';
+ import { barVariance, createVolatility } from './volatility.js';
+@@ -18,7 +19,7 @@ const HOLD = 67; // hours over which a trade has to earn its cost, growing with
+ const WIND_DOWN = 100; // hours before the end from which trades have less and less time to pay
+ const STRESS_HOLD = 0.28;
+ const STRESS_AVERSION = 1.3;
+-const GROSS_BONUS = 4.1e-5; // per hour and unit of gross: fills the book where it adds least risk
++const GROSS_BONUS = 7e-5; // per hour and unit of gross: fills the book where it adds least risk
+ const LONG_RUN = 0.75; // weight of the long-run variance against the current one in the variance ahead
+ const LASTING_LIFT = 0.75; // share of the present trend level's excess variance that the coming hours keep on average
+ // Trades fill at opens, after an hour's first five-minute step. What is random in that step is every symbol's own and
+@@ -28,6 +29,13 @@ const MARKET_VARIANCE = 1.13 - FILL_NOISE; // with jumps, per unit of the model'
+ const OWN_VARIANCE = 1.38 - FILL_NOISE / 3; // the same for an own level, the scale of a Student shock
+ const LINKED_VARIANCE = 0.7; // part of the pair's own variance that its shared shocks explain at a correlation of one
+ const PAIR_SWEEPS = 5;
++const FEEDBACK_LIMIT = 0.015; // in units of hourly idiosyncratic volatility
++const RISK_PIVOT = 0.0056; // 56 basis points per hour for a single leg
++const BOOK_PIVOT = 0.006; // hourly RMS volatility across legs
++const RISK_SCALE = 0.6;
++const MARKET_BUFFER = 1.5; // keep more of the common factor hedged
++const RESIZE_COST = 4e-5; // extra hourly hurdle on established positions
++const FULL_SIZE = 0.1; // weight at which the resize hurdle stops growing
+ 
+ // Best weight of one symbol for 0.5 v x^2 - g x + k |x - held| + price |x|: the better of a long and a short position.
+ function leg(g, v, k, held, price) {
+@@ -75,9 +83,9 @@ function bestBook(problem) {
+ 
+ // Expected log returns per hour over the coming days, and how much of their own shocks JITOSOL and SOL share.
+ function forecast(vol) {
+-  const pair = readPair(vol), drift = driftAhead(vol, pair.link);
++  const pair = readPair(vol), { drift, noDrift } = driftPosterior(vol, pair.link);
+   drift[JITOSOL] += pair.weight * (drift[SOL] - drift[JITOSOL]) + pair.move;
+-  return { drift, link: pair.link };
++  return { drift, link: pair.link, noDrift };
+ }
+ 
+ // Variances of the next scored hours and the expected simple returns, half the variance above the log drift.
+@@ -98,21 +106,56 @@ function impliedReturns(book, { beta, market, idio, shared }) {
+   return mu;
+ }
+ 
++// The adjustment also offsets some of the dilution from blending in the reference book.
++// Cap it separately for each symbol so a run of unusually wide bars cannot dominate the forecast.
++function combinedReturns(view, implied, feedback) {
++  return view.mu.map((x, i) => {
++    const bound = FEEDBACK_LIMIT * sqrt(view.idio[i]);
++    return x + REFERENCE * implied[i] + 1.5 * max(-bound, min(bound, feedback[i]));
++  });
++}
++
++// When drift is unlikely, demand more compensation before trading. A second, bounded hurdle
++// suppresses small adjustments to existing positions without penalising the first purchase.
++export function tradeHurdles(costs, held, hold, noDrift, band) {
++  return costs.map((c, i) => c / hold * band * (1 + noDrift) + RESIZE_COST * min(1, abs(held[i]) / FULL_SIZE));
++}
++
++// Reserve more risk budget for paths where the reference and the drift posterior both allow it.
++// Partial volatility normalisation softens the change in position size at a regime switch.
++function riskMultiplier(idio, gross, noDrift) {
++  const rms = sqrt(idio.reduce((sum, v) => sum + v, 0) / M);
++  const used = gross + (1 - gross) * noDrift;
++  return RISK_SCALE * (1 + used) * (BOOK_PIVOT / rms) ** 0.4;
++}
++
+ /** `observe` takes every closed hour, `decide` returns the target weights, or null before the warm-up is over. */
+ export function createJointBook() {
+   const vol = createVolatility(), variance = new Float64Array(M);
+   let held = new Float64Array(M), elapsed = -1, stressed = 0;
+ 
+-  function target(costs, reference) {
++  // Keep the optimizer's inventory separate from the fixed warm-up allocation.
++  let tilt = null, answer = held;
++
++  function rebalance(costs, reference) {
+     vol.fit();
+-    const view = outlook(vol, forecast(vol), stressed), implied = impliedReturns(reference, view);
+-    const aversion = AVERSION * (stressed ? STRESS_AVERSION : 1) + REFERENCE;
++    const signal = forecast(vol), view = outlook(vol, signal, stressed), implied = impliedReturns(reference, view);
++    const gross = grossOf(reference);
++    const aversion = (AVERSION * (stressed ? STRESS_AVERSION : 1) + REFERENCE) * riskMultiplier(view.idio, gross, signal.noDrift);
+     const left = min(1, max(0.1, (WINDOW - elapsed) / WIND_DOWN));
+     const hold = HOLD * cbrt((vol.n + 1) / WARMUP) * left * (stressed ? STRESS_HOLD : 1);
+-    return bestBook({
+-      mu: view.mu.map((x, i) => x + REFERENCE * implied[i]), v: view.idio.map((x) => aversion * x), k: costs.map((c) => c / hold),
+-      held, beta: view.beta, factor: aversion * view.market, cross: aversion * view.shared,
++    const band = elapsed === 0 || stressed ? 1 : 1 + 0.25 * gross;
++    const feedback = driftFeedback(vol);
++    const next = bestBook({
++      mu: combinedReturns(view, implied, feedback),
++      v: view.idio.map((x) => aversion * x * (sqrt(x) / RISK_PIVOT) ** 0.15),
++      k: tradeHurdles(costs, held, hold, signal.noDrift, band),
++      held, beta: view.beta, factor: aversion * view.market * MARKET_BUFFER, cross: aversion * view.shared,
+     });
++    if (!next.every(Number.isFinite)) return;
++    if (tilt === null) tilt = initialTilt(vol, view, feedback, costs, reference);
++    held = next;
++    answer = held.map((x, i) => x + tilt[i]);
+   }
+ 
+   return {
+@@ -130,10 +173,9 @@ export function createJointBook() {
+       elapsed++;
+       if (elapsed === 0 || now !== stressed || hourOfDay % EVERY === 0) {
+         stressed = now;
+-        const next = target(costs, SYMBOLS.map((s) => book[s] || 0));
+-        if (next.every(Number.isFinite)) held = next;
++        rebalance(costs, SYMBOLS.map((s) => book[s] || 0));
+       }
+-      return held;
++      return answer;
+     },
+   };
+ }
+diff --git a/strategy/volatility.js b/strategy/volatility.js
+index ad2a2ec5ac512058645dd1c34de94a7a0ec36f74..38a2beaba7f93926701d95ff7b1713b2586006b8 100644
+--- a/strategy/volatility.js
++++ b/strategy/volatility.js
+@@ -10,7 +10,7 @@ const { cos, exp, log, max, min, sin, sqrt, PI } = Math;
+ const M = SYMBOLS.length;
+ const HOURS = 2048; // longest prefix kept, twelve weeks
+ const MARKET = { shock: 0.105, keep: 0.855, square: 1 }; // GARCH weights and the mean of the squared shock
+-const OWN = { shock: 0.07, keep: 0.877, square: 1.27 };
++export const OWN = { shock: 0.07, keep: 0.877, square: 1.27 };
+ const SHOCK_CAP = 14;
+ const BETA_START = [0.5, 1.36, 0.9, 1.24, 1.19, 0.9, 0.7, 1.21];
+ const BETA_HOURS = 40; // what the starting betas weigh, in hours of returns
+@@ -38,7 +38,7 @@ export function barVariance(o, h, l, c, before) {
+ }
+ 
+ // Twelve steps show less of the range when the hour travelled far: mean of barVariance per unit variance, given z^2.
+-const rangeSeen = (z2) => 1 - 0.132 * z2 / (1 + 0.16 * z2);
++export const rangeSeen = (z2) => 1 - 0.132 * z2 / (1 + 0.16 * z2);
+ 
+ function start(s) {
+   const total = new Float64Array(M);
